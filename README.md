@@ -17,7 +17,7 @@
 
 ## 下载安装
 
-1. 前往本仓库的 [Releases](https://github.com/xpc188william-ctrl/clash-speed-selector/releases) 页面，下载最新的 `Clash-优选-macOS-arm64.zip`。
+1. 前往本仓库的 [Releases](https://github.com/xpc188william-ctrl/clash-speed-selector/releases) 页面，下载最新的 `ClashSpeedSelector-macOS-arm64.zip`。
 2. 解压后把 `Clash 优选.app` 拖进“应用程序”文件夹。
 3. 打开 `Clash 优选.app`。首次打开如果系统提示“无法验证开发者”，请到 **系统设置 → 隐私与安全性** 里点“仍要打开”，或右键 App 选择“打开”。
    - 应用是本地 ad-hoc 签名、未做 Apple 公证；介意的话可以按下方“从源码构建”自行编译。
