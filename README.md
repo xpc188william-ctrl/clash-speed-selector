@@ -142,8 +142,6 @@ clash-speed-selector/
 ├── assets/
 │   ├── icon.icns          # 应用图标
 │   └── icon.png
-├── .github/workflows/
-│   └── build.yml          # GitHub Actions 自动构建
 ├── LICENSE
 └── README.md
 ```
