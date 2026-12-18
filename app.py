@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import atexit
 import datetime as _dt
+import json
 import logging
 import signal
 import subprocess
@@ -27,6 +28,26 @@ from engine import (
 )
 
 RUNNING_PHASES = ("connecting", "latency", "speed", "switching")
+MENUBAR_ICON_NAME = "menubarTemplate.png"
+
+
+def _resource_path(relative: str) -> Optional[Path]:
+    """在源码运行和 PyInstaller 打包两种环境下定位资源文件。"""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / relative)
+        candidates.append(Path(meipass) / "assets" / Path(relative).name)
+    here = Path(__file__).resolve().parent
+    candidates.append(here / relative)
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        candidates.append(exe.parent.parent / "Resources" / relative)
+        candidates.append(exe.parent.parent / "Resources" / "assets" / Path(relative).name)
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
 
 
 def _short(text: Any, limit: int = 46) -> str:
@@ -65,11 +86,22 @@ def _clear_submenu(item: rumps.MenuItem) -> None:
 
 class ClashSpeedSelectorApp(rumps.App):
     def __init__(self) -> None:
-        super().__init__("ClashSpeedSelector", title="Clash 优选", quit_button=None)
         self.home = app_home()
         self.home.mkdir(parents=True, exist_ok=True)
         (self.home / "logs").mkdir(parents=True, exist_ok=True)
+        self._ui_prefs = self._load_ui_prefs()
+        # 默认只在菜单栏显示图标；文字显示可在菜单里切换
+        self._show_menubar_text = bool(self._ui_prefs.get("menubar_text", False))
+        icon_file = _resource_path(f"assets/{MENUBAR_ICON_NAME}")
+        super().__init__(
+            "ClashSpeedSelector",
+            title="Clash 优选" if icon_file is None else "",
+            icon=None if icon_file is None else str(icon_file),
+            template=True if icon_file is not None else None,
+            quit_button=None,
+        )
         self.log = logging.getLogger("app")
+        self._last_tooltip = ""
         self._quitting = False
         self._poll_count = 0
         self._last_version = -1
@@ -99,6 +131,7 @@ class ClashSpeedSelectorApp(rumps.App):
         self.payload_menu_item = rumps.MenuItem("测速数据量")
         self.margin_menu_item = rumps.MenuItem("切换门槛")
         self.interval_menu_item = rumps.MenuItem("测速间隔")
+        self.menubar_menu_item = rumps.MenuItem("菜单栏显示")
         self.open_log_item = rumps.MenuItem("打开运行日志", callback=self._on_open_log)
         self.open_folder_item = rumps.MenuItem("打开配置文件夹", callback=self._on_open_folder)
         self.quit_item = rumps.MenuItem("退出", callback=self._on_quit)
@@ -106,6 +139,7 @@ class ClashSpeedSelectorApp(rumps.App):
         self._payload_items: list[tuple[str, int, rumps.MenuItem]] = []
         self._margin_items: list[tuple[str, float, rumps.MenuItem]] = []
         self._interval_items: list[tuple[str, int, rumps.MenuItem]] = []
+        self._menubar_items: list[tuple[bool, rumps.MenuItem]] = []
 
         self._build_setting_submenus()
         self._rebuild_profile_menu([], None, False)
@@ -130,6 +164,7 @@ class ClashSpeedSelectorApp(rumps.App):
             self.payload_menu_item,
             self.margin_menu_item,
             self.interval_menu_item,
+            self.menubar_menu_item,
             rumps.separator,
             self.open_log_item,
             self.open_folder_item,
@@ -165,6 +200,11 @@ class ClashSpeedSelectorApp(rumps.App):
             item = rumps.MenuItem(label, callback=lambda sender, v=value: self._on_set_interval(v))
             self._interval_items.append((label, value, item))
             self.interval_menu_item.add(item)
+
+        for label, value in (("仅显示图标", False), ("图标 + 速度文字", True)):
+            item = rumps.MenuItem(label, callback=lambda sender, v=value: self._on_set_menubar_text(v))
+            self._menubar_items.append((value, item))
+            self.menubar_menu_item.add(item)
 
     def _rebuild_profile_menu(self, names: list[str], profile: Optional[str], manual: bool) -> None:
         sig = (tuple(names), profile, manual)
@@ -332,17 +372,29 @@ class ClashSpeedSelectorApp(rumps.App):
         else:
             self.warn_item.hidden = True
 
-        # 菜单栏标题
+        # 菜单栏标题：默认只显示图标，可选显示状态文字
         if paused:
-            title = "优选 · 已暂停"
+            status_title = "优选 · 已暂停"
         elif running:
-            title = "测速中"
+            status_title = "测速中"
         elif phase == "done" and chosen_speed > 0:
-            title = f"优选 {_speed_title(chosen_speed)}"
+            status_title = f"优选 {_speed_title(chosen_speed)}"
         else:
-            title = "Clash 优选"
+            status_title = "Clash 优选"
+        title = status_title if self._show_menubar_text else ""
         if self.title != title:
             self.title = title
+        # 仅显示图标时，把状态放到鼠标悬停提示里
+        tooltip = status_title if not self._show_menubar_text else ""
+        if tooltip != self._last_tooltip:
+            try:
+                nsapp = getattr(self, "_nsapp", None)
+                nsitem = getattr(nsapp, "nsstatusitem", None)
+                if nsitem is not None:
+                    nsitem.setToolTip_(tooltip)
+                    self._last_tooltip = tooltip
+            except Exception:
+                pass
 
         # 暂停/继续
         self.pause_item.title = "继续自动优选" if paused else "暂停自动优选"
@@ -357,6 +409,8 @@ class ClashSpeedSelectorApp(rumps.App):
         interval_now = int(settings.get("interval_seconds") or 0)
         for _label, value, item in self._interval_items:
             item.state = 1 if value == interval_now else 0
+        for value, item in self._menubar_items:
+            item.state = 1 if value == self._show_menubar_text else 0
 
         # 子菜单
         self._rebuild_profile_menu(list(snap.get("profiles") or []), profile, manual)
@@ -382,6 +436,33 @@ class ClashSpeedSelectorApp(rumps.App):
 
     def _on_set_interval(self, value: int) -> None:
         self.engine.update_settings(interval_seconds=value)
+        self._refresh_ui(force=True)
+
+    def _load_ui_prefs(self) -> dict[str, Any]:
+        path = self.home / "ui.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_ui_prefs(self) -> None:
+        try:
+            (self.home / "ui.json").write_text(
+                json.dumps(self._ui_prefs, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            self.log.warning("保存界面设置失败：%s", exc)
+
+    def _on_set_menubar_text(self, value: bool) -> None:
+        value = bool(value)
+        if value == self._show_menubar_text:
+            return
+        self._show_menubar_text = value
+        self._ui_prefs["menubar_text"] = value
+        self._save_ui_prefs()
+        self.log.info("菜单栏显示模式切换为：%s", "图标 + 速度文字" if value else "仅显示图标")
         self._refresh_ui(force=True)
 
     def _apply_manual_profile(self, name: str) -> None:

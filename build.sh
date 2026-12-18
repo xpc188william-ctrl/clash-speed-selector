@@ -15,6 +15,7 @@ fi
   --noconfirm --clean --windowed \
   --name ClashSpeedSelector \
   --icon assets/icon.icns \
+  --add-data "assets/menubarTemplate.png:assets" \
   --osx-bundle-identifier com.clashspeedselector.app \
   --hidden-import rumps --hidden-import yaml \
   app.py
@@ -30,8 +31,8 @@ with open(plist, "rb") as fh:
 info.update({
     "CFBundleDisplayName": "Clash 优选",
     "CFBundleName": "Clash 优选",
-    "CFBundleShortVersionString": "1.0.0",
-    "CFBundleVersion": "1",
+    "CFBundleShortVersionString": "1.1.0",
+    "CFBundleVersion": "2",
     "LSUIElement": True,
     "LSMinimumSystemVersion": "13.0",
     "NSHumanReadableCopyright": "本地工具 · 自动测试 Clash 节点带宽并选择最快节点",

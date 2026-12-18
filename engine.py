@@ -45,7 +45,7 @@ from typing import Any, Optional
 import yaml
 
 APP_NAME = "ClashSpeedSelector"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 DEFAULT_VERGE_DIR = (
     Path.home()
