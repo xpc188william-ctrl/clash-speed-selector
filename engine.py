@@ -45,7 +45,7 @@ from typing import Any, Optional
 import yaml
 
 APP_NAME = "ClashSpeedSelector"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 DEFAULT_VERGE_DIR = (
     Path.home()
@@ -75,6 +75,17 @@ INTERVAL_OPTIONS = [
     ("2 分钟", 120),
     ("3 分钟", 180),
     ("5 分钟", 300),
+]
+
+# 测速模式：full = 每轮测全部在线节点；smart = 智能抽样（省时省流，默认）
+SCAN_MODE_SMART = "smart"
+SCAN_MODE_FULL = "full"
+
+SMART_BUDGET_OPTIONS = [
+    ("每轮 4 个", 4),
+    ("每轮 8 个（推荐）", 8),
+    ("每轮 12 个", 12),
+    ("每轮 16 个", 16),
 ]
 
 BUILTIN_PROXY_NAMES = {
@@ -161,6 +172,8 @@ class Settings:
     manual_profile: Optional[str] = None
     last_active_uid: Optional[str] = None
     extra_exclude_keywords: list[str] = field(default_factory=list)
+    scan_mode: str = SCAN_MODE_SMART
+    smart_budget: int = 8
 
     @classmethod
     def load(cls, path: Path) -> "Settings":
@@ -210,6 +223,14 @@ class Settings:
         keywords = data.get("extra_exclude_keywords")
         if isinstance(keywords, list):
             s.extra_exclude_keywords = [str(k) for k in keywords if str(k).strip()]
+
+        mode = data.get("scan_mode")
+        if isinstance(mode, str) and mode in (SCAN_MODE_SMART, SCAN_MODE_FULL):
+            s.scan_mode = mode
+        try:
+            s.smart_budget = int(_clamp(float(data.get("smart_budget", s.smart_budget)), 3, 64))
+        except Exception:
+            pass
         return s
 
     def save(self, path: Path) -> None:
@@ -923,6 +944,7 @@ class CycleReport:
     results: list[NodeResult]
     warning: Optional[str] = None
     api: str = ""
+    scan_mode: str = SCAN_MODE_FULL
 
     def to_dict(self) -> dict[str, Any]:
         d = dataclasses.asdict(self)
@@ -930,9 +952,10 @@ class CycleReport:
         return d
 
     def summary(self) -> str:
+        mode_text = "智能抽样" if self.scan_mode == SCAN_MODE_SMART else "全量测速"
         lines = [
             f"Profile: {self.profile}  |  分组: {self.group}  |  接口: {self.api}",
-            f"候选 {self.candidates_total}，在线 {self.live_count}，完成测速 {self.tested_count}，跳过 {self.skipped_count}",
+            f"候选 {self.candidates_total}，在线 {self.live_count}，完成测速 {self.tested_count}，未测 {self.skipped_count}（{mode_text}）",
             f"本轮最快: {self.best}  {self.best_speed_mbps:.1f} Mbps（延迟 {self.best_latency_ms} ms）",
             f"最终节点: {self.chosen}  {self.chosen_speed_mbps:.1f} Mbps",
             f"是否切换: {'是' if self.switched else '否'}  |  {self.reason}",
@@ -947,11 +970,54 @@ class CycleReport:
             elif r.status == "offline":
                 lines.append(f"  离线（延迟测试失败）          {r.name}")
             elif r.status == "skipped":
-                lines.append(f"  跳过（本轮时间预算用尽）      {r.name}")
+                lines.append(f"  {r.note or '跳过（本轮时间预算用尽）'}      {r.name}")
             else:
                 note = f"（{r.note}）" if r.note else ""
                 lines.append(f"  测速失败{note}                {r.name}")
         return "\n".join(lines)
+
+
+def select_smart_batch(
+    live: list[str],
+    latency_map: dict[str, Optional[int]],
+    candidates: list[str],
+    current_direct: Optional[str],
+    last_best: Optional[str],
+    last_tested_round: dict[str, int],
+    budget: int,
+) -> list[str]:
+    """智能抽样：为大订阅挑选本轮实际做带宽测速的节点。
+
+    规则：
+    1. 当前正在使用的节点（在线时）必定测速——用于判断是否切换；
+    2. 上一轮选出的最快节点必定测速——用于验证它是否仍然最快；
+    3. 其余名额按「最久未测优先 → 延迟低优先 → 订阅原顺序」轮转补齐。
+    这样每轮只测少量节点，但多轮下来整个订阅的节点都会被均匀测到。
+    """
+    live_set = set(live)
+    order_index = {name: i for i, name in enumerate(candidates)}
+    selected: list[str] = []
+
+    def add(name: Optional[str]) -> None:
+        if name and name in live_set and name not in selected:
+            selected.append(name)
+
+    add(current_direct)
+    add(last_best)
+
+    remaining = [n for n in live if n not in selected]
+    remaining.sort(
+        key=lambda n: (
+            last_tested_round.get(n, -1),
+            latency_map.get(n) or 10**9,
+            order_index.get(n, 10**9),
+        )
+    )
+    for name in remaining:
+        if len(selected) >= budget:
+            break
+        selected.append(name)
+    return selected
 
 
 # ---------------------------------------------------------------------------
@@ -987,6 +1053,11 @@ class SpeedSelectorEngine:
         self._curl_proc: Optional[subprocess.Popen[Any]] = None
         self._active_tmpdir: Optional[Path] = None
         self._priority_nodes: set[str] = set()  # 上一轮因时间预算被跳过的节点，下一轮优先测
+        self._force_full_round = False  # “立即全量测速”仅对下一轮生效
+        self._round_index = 0
+        self._node_last_round: dict[str, int] = {}  # 节点名 → 最近一次测速的轮次号（智能抽样轮转用）
+        self._last_best_name: Optional[str] = None  # 上一轮最快节点（智能抽样必测）
+        self._rotation_signature: Optional[tuple[str, ...]] = None  # 候选节点集合签名，变化时重置轮转
 
         self._snapshot: dict[str, Any] = {
             "version": 0,
@@ -1022,6 +1093,7 @@ class SpeedSelectorEngine:
             "profile_record": None,
             "switched": False,
             "reason": "",
+            "scan_mode": None,
         }
 
         # 启动时同步一次 Profile（只读本地文件，很快）
@@ -1263,6 +1335,16 @@ class SpeedSelectorEngine:
                 self._single_run = True
         self._wake.set()
 
+    def trigger_full_scan(self) -> None:
+        """立即执行一轮全量测速（本轮测试全部在线节点，完成后恢复所设置的测速模式）。"""
+        with self._lock:
+            self._force_full_round = True
+            self._force_next = True
+            if self._paused:
+                self._single_run = True
+        self.log.info("用户触发「立即全量测速」")
+        self._wake.set()
+
     def set_paused(self, paused: bool) -> None:
         with self._lock:
             self._paused = bool(paused)
@@ -1289,6 +1371,12 @@ class SpeedSelectorEngine:
                     value = float(_clamp(float(value), 2.0, 30.0))
                 elif key == "switch_margin_percent":
                     value = float(_clamp(float(value), 0.0, 100.0))
+                elif key == "scan_mode":
+                    value = str(value)
+                    if value not in (SCAN_MODE_SMART, SCAN_MODE_FULL):
+                        continue
+                elif key == "smart_budget":
+                    value = int(_clamp(float(value), 3, 64))
                 setattr(self._settings, key, value)
             try:
                 self._settings.save(self.home / "settings.json")
@@ -1373,8 +1461,8 @@ class SpeedSelectorEngine:
 
     # ----- 单轮测速 ---------------------------------------------------------
 
-    def run_cycle(self, switch: bool = True) -> CycleReport:
-        """执行一轮完整测速。switch=False 时只测速不实际切换（用于试运行）。"""
+    def run_cycle(self, switch: bool = True, force_full: bool = False) -> CycleReport:
+        """执行一轮完整测速。switch=False 时只测速不实际切换（用于试运行）；force_full=True 时本轮全量测速。"""
         cycle_start = time.monotonic()
         started_at = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self._check_cancelled()
@@ -1514,18 +1602,69 @@ class SpeedSelectorEngine:
         if not live:
             raise EngineError("所有候选节点延迟测试均失败，可能 Clash 未联网或节点全部失效；已保持当前节点不变。")
 
-        # 5) 启动临时内核，为在线节点建立独立端口并串行测速
-        self._snap_update(phase="speed", live_count=len(live), progress_done=0, progress_total=len(live))
+        # 5) 决定本轮测速名单：全量 or 智能抽样（省时省流）
         with self._lock:
             priority = set(self._priority_nodes)
-        test_order = sorted(
-            live,
-            key=lambda n: (
-                0 if n in priority else 1,
-                latency_map.get(n) or 10**9,
-                candidates.index(n),
-            ),
+            force_full = force_full or self._force_full_round
+            self._force_full_round = False
+            last_best_name = self._last_best_name
+            round_index = self._round_index
+            last_tested = dict(self._node_last_round)
+
+        signature = tuple(sorted(candidates))
+        if signature != self._rotation_signature:
+            if self._rotation_signature is not None:
+                self.log.info(
+                    "候选节点列表已变化（%d → %d 个），重置智能抽样轮转记录",
+                    len(self._rotation_signature),
+                    len(signature),
+                )
+                round_index = 0
+                last_tested = {}
+                last_best_name = None
+            self._rotation_signature = signature
+            with self._lock:
+                self._round_index = round_index
+                self._node_last_round = last_tested
+                self._last_best_name = last_best_name
+
+        order_index = {name: i for i, name in enumerate(candidates)}
+        smart_active = (
+            not force_full
+            and settings.scan_mode == SCAN_MODE_SMART
+            and len(live) > settings.smart_budget
         )
+        if smart_active:
+            test_order = select_smart_batch(
+                live=live,
+                latency_map=latency_map,
+                candidates=candidates,
+                current_direct=context.current_direct,
+                last_best=last_best_name,
+                last_tested_round=last_tested,
+                budget=settings.smart_budget,
+            )
+            self.log.info(
+                "智能抽样：本轮测速 %d/%d 个在线节点（每轮名额 %d；当前节点与上轮最快必测，其余按最久未测轮转）",
+                len(test_order),
+                len(live),
+                settings.smart_budget,
+            )
+        else:
+            test_order = sorted(
+                live,
+                key=lambda n: (
+                    0 if n in priority else 1,
+                    latency_map.get(n) or 10**9,
+                    order_index.get(n, 10**9),
+                ),
+            )
+            if force_full and settings.scan_mode == SCAN_MODE_SMART:
+                self.log.info("本轮执行全量测速：%d 个在线节点", len(test_order))
+
+        mode_label = SCAN_MODE_SMART if smart_active else SCAN_MODE_FULL
+        test_order_set = set(test_order)
+        self._snap_update(phase="speed", live_count=len(live), progress_done=0, progress_total=len(test_order))
         result_map: dict[str, NodeResult] = {}
         for name in offline:
             result_map[name] = NodeResult(
@@ -1545,6 +1684,16 @@ class SpeedSelectorEngine:
                 latency_ms=latency_map.get(name),
                 status="pending",
             )
+
+        # 智能抽样：本轮没有抽中的在线节点标记为 skipped（不消耗测速流量）
+        for name in live:
+            if name not in test_order_set:
+                result_map[name] = NodeResult(
+                    name=name,
+                    latency_ms=latency_map.get(name),
+                    status="skipped",
+                    note="智能抽样：本轮未抽中",
+                )
 
         core = find_mihomo_core()
         curl = find_curl()
@@ -1666,7 +1815,14 @@ class SpeedSelectorEngine:
         skipped_count = sum(1 for r in results if r.status == "skipped")
         data_bytes = sum(r.bytes_downloaded for r in results)
         with self._lock:
-            self._priority_nodes = {r.name for r in results if r.status == "skipped"}
+            self._priority_nodes = {
+                r.name for r in results if r.status == "skipped" and r.note == "本轮时间预算用尽"
+            }
+            # 记录本轮实际测过的节点与轮次号，供下一轮智能抽样轮转排序
+            for r in results:
+                if r.status in ("ok", "speed_failed"):
+                    self._node_last_round[r.name] = round_index
+            self._round_index = round_index + 1
 
         # 先把本轮结果写入快照，即使后面没有可用节点也能在菜单里看到
         self._snap_update(
@@ -1683,6 +1839,8 @@ class SpeedSelectorEngine:
             eligible,
             key=lambda r: (r.speed_mbps, -(r.latency_ms if r.latency_ms is not None else 10**9)),
         )
+        with self._lock:
+            self._last_best_name = best.name
         current_direct = context.current_direct
         current_before = current_direct or context.current_raw
         current_res = result_map.get(current_direct) if current_direct else None
@@ -1770,6 +1928,7 @@ class SpeedSelectorEngine:
             progress_node=None,
             switched=switched,
             reason=reason,
+            scan_mode=mode_label,
         )
 
         report = CycleReport(
@@ -1795,6 +1954,7 @@ class SpeedSelectorEngine:
             results=results,
             warning=context.warning,
             api=api.describe(),
+            scan_mode=mode_label,
         )
         self.log.info(
             "本轮完成：最快=%s %.1f Mbps，最终=%s，%s；流量 %.1f MB，用时 %.1f s",
@@ -2007,10 +2167,10 @@ def _cmd_discover() -> int:
     return 0
 
 
-def _cmd_once(no_switch: bool, as_json: bool) -> int:
+def _cmd_once(no_switch: bool, as_json: bool, full: bool = False) -> int:
     engine = SpeedSelectorEngine(console_log=False)
     try:
-        report = engine.run_cycle(switch=not no_switch)
+        report = engine.run_cycle(switch=not no_switch, force_full=full)
     except Exception as exc:
         print(f"测速失败：{exc}", file=sys.stderr)
         return 1
@@ -2028,6 +2188,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     group.add_argument("--list-profiles", action="store_true", help="列出 Clash Verge 中的 Profile")
     group.add_argument("--discover", action="store_true", help="检查 Clash 控制接口连接")
     parser.add_argument("--no-switch", action="store_true", help="只测速，不实际切换节点")
+    parser.add_argument("--full", action="store_true", help="本轮强制全量测速（忽略智能抽样）")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出测速报告")
     args = parser.parse_args(argv)
 
@@ -2036,7 +2197,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.discover:
         return _cmd_discover()
     if args.once:
-        return _cmd_once(no_switch=args.no_switch, as_json=args.json)
+        return _cmd_once(no_switch=args.no_switch, as_json=args.json, full=args.full)
     return 0
 
 

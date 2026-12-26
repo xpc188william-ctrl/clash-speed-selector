@@ -22,6 +22,9 @@ from engine import (
     INTERVAL_OPTIONS,
     MARGIN_OPTIONS,
     PAYLOAD_OPTIONS,
+    SCAN_MODE_FULL,
+    SCAN_MODE_SMART,
+    SMART_BUDGET_OPTIONS,
     SpeedSelectorEngine,
     app_home,
     log_path,
@@ -124,10 +127,13 @@ class ClashSpeedSelectorApp(rumps.App):
 
         # 操作项
         self.test_now_item = rumps.MenuItem("立即测速", callback=self._on_test_now)
+        self.full_scan_item = rumps.MenuItem("立即全量测速（本轮测全部节点）", callback=self._on_full_scan)
         self.pause_item = rumps.MenuItem("暂停自动优选", callback=self._on_pause)
         self.profile_input_item = rumps.MenuItem("输入当前 Profile…", callback=self._on_input_profile)
         self.profile_menu_item = rumps.MenuItem("选择 Profile")
         self.results_menu_item = rumps.MenuItem("本轮测速结果")
+        self.scan_mode_menu_item = rumps.MenuItem("测速模式")
+        self.budget_menu_item = rumps.MenuItem("每轮抽样数量")
         self.payload_menu_item = rumps.MenuItem("测速数据量")
         self.margin_menu_item = rumps.MenuItem("切换门槛")
         self.interval_menu_item = rumps.MenuItem("测速间隔")
@@ -136,6 +142,8 @@ class ClashSpeedSelectorApp(rumps.App):
         self.open_folder_item = rumps.MenuItem("打开配置文件夹", callback=self._on_open_folder)
         self.quit_item = rumps.MenuItem("退出", callback=self._on_quit)
 
+        self._scan_mode_items: list[tuple[str, rumps.MenuItem]] = []
+        self._budget_items: list[tuple[int, rumps.MenuItem]] = []
         self._payload_items: list[tuple[str, int, rumps.MenuItem]] = []
         self._margin_items: list[tuple[str, float, rumps.MenuItem]] = []
         self._interval_items: list[tuple[str, int, rumps.MenuItem]] = []
@@ -155,12 +163,15 @@ class ClashSpeedSelectorApp(rumps.App):
             self.warn_item,
             rumps.separator,
             self.test_now_item,
+            self.full_scan_item,
             self.pause_item,
             rumps.separator,
             self.profile_input_item,
             self.profile_menu_item,
             self.results_menu_item,
             rumps.separator,
+            self.scan_mode_menu_item,
+            self.budget_menu_item,
             self.payload_menu_item,
             self.margin_menu_item,
             self.interval_menu_item,
@@ -186,6 +197,20 @@ class ClashSpeedSelectorApp(rumps.App):
     # ----- 子菜单构建 -------------------------------------------------------
 
     def _build_setting_submenus(self) -> None:
+        # 测速模式：智能抽样（省时省流） / 全量测速
+        for label, value in (
+            ("智能抽样 · 省时省流（推荐）", SCAN_MODE_SMART),
+            ("全量测速 · 每轮测全部节点", SCAN_MODE_FULL),
+        ):
+            item = rumps.MenuItem(label, callback=lambda sender, v=value: self._on_set_scan_mode(v))
+            self._scan_mode_items.append((value, item))
+            self.scan_mode_menu_item.add(item)
+
+        for label, value in SMART_BUDGET_OPTIONS:
+            item = rumps.MenuItem(label, callback=lambda sender, v=value: self._on_set_budget(v))
+            self._budget_items.append((value, item))
+            self.budget_menu_item.add(item)
+
         for label, value in PAYLOAD_OPTIONS:
             item = rumps.MenuItem(label, callback=lambda sender, v=value: self._on_set_payload(v))
             self._payload_items.append((label, value, item))
@@ -269,7 +294,9 @@ class ClashSpeedSelectorApp(rumps.App):
                 note = _short(r.get("note") or "测速失败", 24)
                 item = rumps.MenuItem(f"失败（{note}） · {name}")
             elif status == "skipped":
-                item = rumps.MenuItem(f"跳过 · {name}")
+                note = str(r.get("note") or "")
+                label = "未抽中" if "抽样" in note else "跳过"
+                item = rumps.MenuItem(f"{label} · {name}")
             else:
                 item = rumps.MenuItem(f"未定义 · {name}")
             self.results_menu_item.add(item)
@@ -351,10 +378,17 @@ class ClashSpeedSelectorApp(rumps.App):
         self.best_item.title = best_text
 
         if last_time:
+            tested_now = int(snap.get("tested_count") or 0)
+            total_now = int(snap.get("candidates_total") or 0)
+            live_now = int(snap.get("live_count") or 0)
+            if str(snap.get("scan_mode") or "") == SCAN_MODE_SMART:
+                tested_text = f"已测 {tested_now}/{total_now}（智能抽样）"
+            else:
+                tested_text = f"已测 {tested_now}/{total_now}"
             data_text = (
                 f"本轮流量：{float(snap.get('data_bytes') or 0) / 1_000_000:.1f} MB · "
                 f"用时 {float(snap.get('elapsed') or 0):.0f}s · "
-                f"{int(snap.get('live_count') or 0)}/{int(snap.get('candidates_total') or 0)} 在线"
+                f"{tested_text} · {live_now} 个在线"
             )
         else:
             data_text = "本轮流量：—"
@@ -400,6 +434,14 @@ class ClashSpeedSelectorApp(rumps.App):
         self.pause_item.title = "继续自动优选" if paused else "暂停自动优选"
 
         # 设置勾选项
+        scan_mode_now = str(settings.get("scan_mode") or SCAN_MODE_SMART)
+        for value, item in self._scan_mode_items:
+            item.state = 1 if value == scan_mode_now else 0
+        budget_now = int(settings.get("smart_budget") or 8)
+        for value, item in self._budget_items:
+            item.state = 1 if value == budget_now else 0
+        # 只有智能抽样模式才需要“每轮抽样数量”
+        self.budget_menu_item.hidden = scan_mode_now != SCAN_MODE_SMART
         payload_now = int(settings.get("payload_bytes") or 0)
         for _label, value, item in self._payload_items:
             item.state = 1 if value == payload_now else 0
@@ -420,6 +462,17 @@ class ClashSpeedSelectorApp(rumps.App):
 
     def _on_test_now(self, sender: Any) -> None:
         self.engine.trigger_now()
+
+    def _on_full_scan(self, sender: Any) -> None:
+        self.engine.trigger_full_scan()
+
+    def _on_set_scan_mode(self, value: str) -> None:
+        self.engine.update_settings(scan_mode=value)
+        self._refresh_ui(force=True)
+
+    def _on_set_budget(self, value: int) -> None:
+        self.engine.update_settings(smart_budget=value)
+        self._refresh_ui(force=True)
 
     def _on_pause(self, sender: Any) -> None:
         snap = self.engine.snapshot()
